@@ -5,7 +5,7 @@ For each file in the dump manifest that has not been loaded yet, the script
   1. downloads the file,
   2. uses DuckDB to keep Normal-mode ranked and unranked matches and flatten them into four CSV files
      (match, match_player, match_player_item, match_player_stat),
-  3. copies them into Postgres inside one transaction, skipping rows that already exist, and records the file in
+  3. copies them into Postgres in committed slices, skipping matches that are already loaded, and records the file in
      ingest_file so a re-run skips it.
 
 Run it after the EF migrations have created the tables. The app keeps the data current afterwards; re-running the script
@@ -212,13 +212,19 @@ def extract(parquet_path, out_dir, threads, memory_limit, since=None):
 
 
 def load(dsn, key, out_dir, counts, slice_rows):
-    """Loads a file's CSVs into the tables in small committed slices.
+    """Loads a file's CSVs into the tables in small committed slices, skipping matches that are already loaded.
+
+    The dump host rebuilds partitions under new keys, so a file can repeat matches loaded from an earlier build. Inserting
+    those rows again with ON CONFLICT DO NOTHING is very slow once their chunks are compressed (about 1k rows/s against
+    24k), so the file's matches are first checked against the match table, limited to the file's time range so only a
+    chunk or two is read. Players, items and stats are then loaded only for the new matches, and the match rows go in
+    last. A match row therefore means its other rows are complete: after a crash the file is read again, its matches still
+    count as new, and the rows that did get in are skipped by ON CONFLICT.
 
     Each CSV is sorted by match id. It is read in slices of slice_rows lines; every slice is copied into a small temp table
-    and inserted with ON CONFLICT DO NOTHING in its own transaction. Timescale locks the hypertable while an insert creates
-    a chunk and holds the lock until commit, so committing a slice at a time keeps that lock to seconds and lets parallel
-    workers coexist. Loading is safe to repeat: rows that exist are skipped, and the file is only recorded as loaded after
-    everything else, so a crash just means the file is read again.
+    and inserted in its own transaction. Timescale locks the hypertable while an insert creates a chunk and holds the lock
+    until commit, so committing a slice at a time keeps that lock to seconds and lets parallel workers coexist. The file is
+    only recorded as loaded after everything else.
 
     The slices are cut from the file, not from a table inside the database. An earlier version copied a whole file into one
     temp table and cut it with WHERE match_id BETWEEN ..., which scans the entire temp table for every slice. The temp
@@ -228,46 +234,113 @@ def load(dsn, key, out_dir, counts, slice_rows):
     import itertools
 
     import psycopg  # imported late so --extract-only works without it
+    from psycopg import sql
 
-    for table, (columns, _) in TABLES.items():
-        if counts[table] == 0:
-            continue
+    match_columns = ", ".join(TABLES["match"][0])
 
-        column_list = ", ".join(columns)
-        staging = f"stg_{table}"
-        csv_path = os.path.join(out_dir, f"{table}.csv")
-        added = 0
-        slices = 0
-        started = time.time()
-
-        with psycopg.connect(dsn, autocommit=True) as conn, open(csv_path, "rb") as csv_file:
-            # Durability on commit is not needed (a file can be loaded again), and it makes the load noticeably faster.
-            conn.execute("SET synchronous_commit = off")
-            conn.execute(f"CREATE TEMP TABLE {staging} (LIKE {table} INCLUDING DEFAULTS)")
-
-            while True:
-                lines = list(itertools.islice(csv_file, slice_rows))
-                if not lines:
-                    break
-
-                with conn.cursor() as cur:
-                    with cur.copy(f"COPY {staging} ({column_list}) FROM STDIN WITH (FORMAT csv)") as copy:
-                        copy.write(b"".join(lines))
-
-                cur = conn.execute(f"INSERT INTO {table} ({column_list}) SELECT {column_list} FROM {staging} ON CONFLICT DO NOTHING")
-                added += cur.rowcount
-                conn.execute(f"TRUNCATE {staging}")
-                slices += 1
-
-        seconds = max(time.time() - started, 0.001)
-        log(f"  {table}: {counts[table]:,} rows read, {added:,} new ({slices} slices, {counts[table] / seconds:,.0f} rows/s)")
-
+    # One session for the whole file: the temp tables holding the file's matches are used by every table's load.
     with psycopg.connect(dsn, autocommit=True) as conn:
+        # Durability on commit is not needed (a file can be loaded again), and it makes the load noticeably faster.
+        conn.execute("SET synchronous_commit = off")
+
+        new_matches = 0
+        if counts["match"]:
+            # A file holds about 20k matches, so they are staged in one go.
+            conn.execute("CREATE TEMP TABLE stg_match_all (LIKE match INCLUDING DEFAULTS)")
+            with conn.cursor() as cur, open(os.path.join(out_dir, "match.csv"), "rb") as csv_file:
+                with cur.copy(f"COPY stg_match_all ({match_columns}) FROM STDIN WITH (FORMAT csv)") as copy:
+                    copy.write(csv_file.read())
+            low, high = conn.execute("SELECT min(start_time), max(start_time) FROM stg_match_all").fetchone()
+
+            # The bounds are literals so the planner can exclude chunks outside the file's time range. Without them the
+            # lookup reads every chunk of the compressed match table (a lookup like that once exhausted the server's
+            # memory).
+            conn.execute(
+                sql.SQL(
+                    "CREATE TEMP TABLE new_match AS SELECT s.match_id FROM stg_match_all s WHERE NOT EXISTS ("
+                    "SELECT 1 FROM match m WHERE m.start_time >= {low} AND m.start_time <= {high} AND m.match_id = s.match_id)"
+                ).format(low=sql.Literal(low), high=sql.Literal(high))
+            )
+            conn.execute("CREATE UNIQUE INDEX ON new_match (match_id)")
+            conn.execute("ANALYZE new_match")
+            new_matches = conn.execute("SELECT count(*) FROM new_match").fetchone()[0]
+
+        if counts["match"] and new_matches < counts["match"]:
+            log(f"  {counts['match'] - new_matches:,} of {counts['match']:,} matches are already loaded, skipping their rows")
+
+        if new_matches:
+            decompress_overlapping(conn, low, high)
+
+            for table, (columns, _) in TABLES.items():
+                if table == "match" or counts[table] == 0:
+                    continue
+
+                column_list = ", ".join(columns)
+                staging = f"stg_{table}"
+                added = 0
+                slices = 0
+                started = time.time()
+
+                conn.execute(f"CREATE TEMP TABLE {staging} (LIKE {table} INCLUDING DEFAULTS)")
+                with open(os.path.join(out_dir, f"{table}.csv"), "rb") as csv_file:
+                    while True:
+                        lines = list(itertools.islice(csv_file, slice_rows))
+                        if not lines:
+                            break
+
+                        with conn.cursor() as cur:
+                            with cur.copy(f"COPY {staging} ({column_list}) FROM STDIN WITH (FORMAT csv)") as copy:
+                                copy.write(b"".join(lines))
+
+                        cur = conn.execute(
+                            f"INSERT INTO {table} ({column_list}) SELECT {column_list} FROM {staging} "
+                            f"WHERE match_id IN (SELECT match_id FROM new_match) ON CONFLICT DO NOTHING"
+                        )
+                        added += cur.rowcount
+                        conn.execute(f"TRUNCATE {staging}")
+                        slices += 1
+
+                seconds = max(time.time() - started, 0.001)
+                log(f"  {table}: {counts[table]:,} rows read, {added:,} new ({slices} slices, {counts[table] / seconds:,.0f} rows/s)")
+
+            # Last, so a match row is only there once its players, items and stats are.
+            cur = conn.execute(
+                f"INSERT INTO match ({match_columns}) SELECT {match_columns} FROM stg_match_all "
+                f"WHERE match_id IN (SELECT match_id FROM new_match) ON CONFLICT DO NOTHING"
+            )
+            log(f"  match: {counts['match']:,} rows read, {cur.rowcount:,} new")
+
         conn.execute(
             "INSERT INTO ingest_file (key, rows, ingested_at) VALUES (%s, %s, now()) "
             "ON CONFLICT (key) DO UPDATE SET rows = EXCLUDED.rows, ingested_at = EXCLUDED.ingested_at",
             (key, counts["match_player"]),
         )
+
+
+def decompress_overlapping(conn, low, high):
+    """Decompresses the compressed chunks a file's matches fall in, before its rows are inserted.
+
+    Inserting into a compressed chunk is very slow even for new rows: Timescale decompresses the batches each row could
+    conflict with, one insert at a time. Decompressing the chunk once up front lets the inserts run at full speed. The
+    compress-behind pass compresses the chunk again once loading has moved three days past it, and --finalize does the
+    rest. A chunk that can't be decompressed (another worker holds it) is loaded into as it is, just more slowly.
+    """
+    import psycopg
+
+    for table in TABLES:
+        chunks = [r[0] for r in conn.execute(
+            "SELECT format('%%I.%%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks "
+            "WHERE format('%%I.%%I', hypertable_schema, hypertable_name)::regclass = %s::regclass "
+            "AND is_compressed AND range_start <= %s AND range_end > %s",
+            (table, high, low),
+        ).fetchall()]
+        for chunk in chunks:
+            started = time.time()
+            try:
+                conn.execute("SELECT decompress_chunk(%s::regclass, if_compressed => true)", (chunk,))
+                log(f"  Decompressed {chunk} ({table}) in {time.time() - started:,.0f} s so new rows load at full speed")
+            except psycopg.Error as error:
+                log(f"  Couldn't decompress {chunk}, loading into it compressed: {str(error).splitlines()[0]}")
 
 
 def claim_file(dsn, key):
