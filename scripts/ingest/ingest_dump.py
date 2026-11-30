@@ -19,9 +19,12 @@ import argparse
 import json
 import os
 import shutil
+import signal
 import sys
 import tempfile
 import time
+import traceback
+import urllib.error
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
@@ -145,17 +148,41 @@ def log(message):
 
 
 def open_url(url):
-    # The dump host rejects Python's default User-Agent with a 403, so identify the client explicitly.
-    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Voidwell.Deadlock-ingest"}))
+    # The dump host rejects Python's default User-Agent with a 403, so identify the client explicitly. The timeout applies to
+    # each read, so a stalled connection fails instead of hanging the worker forever.
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Voidwell.Deadlock-ingest"}), timeout=120)
 
 
-def download(url, path):
-    with open_url(url) as response, open(path, "wb") as out:
-        shutil.copyfileobj(response, out, length=1024 * 1024)
+class FileGone(Exception):
+    """The dump host no longer has the file. It rebuilds partitions under new keys and deletes the old files, so a file from a
+    manifest read hours ago can disappear before the worker gets to it."""
 
 
-def extract(parquet_path, out_dir, threads, memory_limit):
-    """Writes one CSV per table for the file and returns {table: row count}."""
+def download(url, path, expected_bytes, attempts=3):
+    """Downloads the file, checking its size against the manifest so a truncated download is retried instead of extracted."""
+    for attempt in range(1, attempts + 1):
+        try:
+            with open_url(url) as response, open(path, "wb") as out:
+                shutil.copyfileobj(response, out, length=1024 * 1024)
+            size = os.path.getsize(path)
+            if not expected_bytes or size == expected_bytes:
+                return
+            error = f"got {size:,} bytes, expected {expected_bytes:,}"
+        except urllib.error.HTTPError as ex:
+            if ex.code == 404:
+                raise FileGone(url) from None
+            error = str(ex)
+        except OSError as ex:  # URLError, timeouts and connection resets are all OSErrors
+            error = str(ex)
+        if attempt == attempts:
+            raise RuntimeError(f"download failed after {attempts} attempts: {error}")
+        log(f"  Download attempt {attempt} failed ({error}), retrying")
+        time.sleep(30 * attempt)
+
+
+def extract(parquet_path, out_dir, threads, memory_limit, since=None):
+    """Writes one CSV per table for the file and returns {table: row count}. Matches that started before `since` are left
+    out, so the import keeps to the same window as the database's retention policy."""
     con = duckdb.connect()
     con.execute("SET TimeZone = 'UTC'")
     con.execute(f"SET threads = {int(threads)}")
@@ -166,7 +193,8 @@ def extract(parquet_path, out_dir, threads, memory_limit):
     con.execute(f"SET temp_directory = '{out_dir.replace(chr(92), '/')}'")
 
     path = parquet_path.replace("\\", "/")
-    con.execute(f"CREATE VIEW src AS SELECT * FROM read_parquet('{path}') WHERE {MATCH_FILTER}")
+    age_filter = f" AND start_time >= TIMESTAMPTZ '{since.isoformat()}'" if since else ""
+    con.execute(f"CREATE VIEW src AS SELECT * FROM read_parquet('{path}') WHERE {MATCH_FILTER}{age_filter}")
 
     counts = {}
     for table, (columns, select) in TABLES.items():
@@ -272,15 +300,30 @@ def database_size_gb(dsn):
 
 
 def compress_older_than(dsn, cutoff):
-    """Compresses every chunk of the match tables that ends before the cutoff. Chunks already compressed are skipped."""
+    """Compresses every chunk of the match tables that ends before the cutoff. Chunks already compressed are skipped.
+
+    Compression is housekeeping: --finalize compresses whatever is left at the end. So no error here stops the loading.
+    """
     import psycopg
 
-    # Compression runs outside a transaction so each chunk is committed (and its disk space reclaimed) as it finishes.
-    with psycopg.connect(dsn, autocommit=True) as conn:
-        for table in TABLES:
-            chunks = [r[0] for r in conn.execute("SELECT show_chunks(%s::regclass, older_than => %s)", (table, cutoff)).fetchall()]
-            for chunk in chunks:
-                conn.execute("SELECT compress_chunk(%s::regclass, if_not_compressed => true)", (chunk,))
+    try:
+        # Compression runs outside a transaction so each chunk is committed (and its disk space reclaimed) as it finishes.
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            # One worker compresses at a time. Two workers racing for the same chunk fail with "already compressed" or a
+            # serialization error. A worker that doesn't get the lock leaves the work to the one that has it.
+            if not conn.execute("SELECT pg_try_advisory_lock(hashtext('deadlock-ingest-compress'))").fetchone()[0]:
+                return
+            for table in TABLES:
+                chunks = [r[0] for r in conn.execute("SELECT show_chunks(%s::regclass, older_than => %s)", (table, cutoff)).fetchall()]
+                for chunk in chunks:
+                    try:
+                        conn.execute("SELECT compress_chunk(%s::regclass, if_not_compressed => true)", (chunk,))
+                    except psycopg.Error as error:
+                        # Usually another worker is writing rows into this chunk (files can hold a few matches from earlier
+                        # days), which aborts the compression. Leave it for the next pass or --finalize.
+                        log(f"  Skipped compressing {chunk}: {str(error).splitlines()[0]}")
+    except psycopg.Error as error:
+        log(f"  Compression pass failed, continuing: {str(error).splitlines()[0]}")
 
 
 def print_stats(dsn):
@@ -307,6 +350,9 @@ def main():
     parser.add_argument("--max-files", type=int, help="Stop after this many files (useful for a trial run)")
     parser.add_argument("--work-dir", help="Scratch directory for downloads and CSVs (needs room for the largest file)")
     parser.add_argument("--threads", type=int, default=4)
+    parser.add_argument("--max-age-days", type=int, default=365,
+                        help="Leave out matches older than this many days (0 loads everything). Matches the 12 month "
+                             "retention policy on the match tables, which would drop older rows anyway")
     parser.add_argument("--memory-limit", default="12GB", help="Memory DuckDB may use per worker; the largest files need several GB")
     parser.add_argument("--compress-behind-days", type=int, default=3,
                         help="After each base file, compress chunks that end this many days before the file's earliest match "
@@ -322,17 +368,27 @@ def main():
                         help="Load only pending files whose key contains TEXT (for example part-133)")
     parser.add_argument("--finalize", action="store_true",
                         help="Compress all chunks older than 7 days, print statistics and exit. Run once after all workers finish.")
+    parser.add_argument("--max-failures", type=int, default=5,
+                        help="Stop after this many files in a row fail (a failed file is logged, left unrecorded and retried "
+                             "on the next run)")
     parser.add_argument("--slice-rows", type=int, default=400_000,
                         help="Rows inserted per committed slice. Smaller slices hold the chunk-creation lock for less time")
     parser.add_argument("--stats", action="store_true", help="Print compression statistics and exit")
     parser.add_argument("--extract-only", metavar="PARQUET", help="Convert one local Parquet file and print row counts; no database")
     args = parser.parse_args()
 
+    # docker stop sends SIGTERM, which by default ends Python without running finally blocks, so the file's scratch
+    # directory (up to tens of GB) would be left behind. Turn it into a normal exit.
+    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(143))
+
+    # Fixed for the whole run so every file in it is cut at the same point.
+    args.since = datetime.now(timezone.utc) - timedelta(days=args.max_age_days) if args.max_age_days else None
+
     work_root = args.work_dir or tempfile.gettempdir()
 
     if args.extract_only:
         out_dir = tempfile.mkdtemp(prefix="deadlock-extract-", dir=work_root)
-        counts, min_start = extract(args.extract_only, out_dir, args.threads, args.memory_limit)
+        counts, min_start = extract(args.extract_only, out_dir, args.threads, args.memory_limit, args.since)
         for table, count in counts.items():
             print(f"{table}: {count:,} rows -> {os.path.join(out_dir, table + '.csv')}")
         print(f"earliest match: {min_start}")
@@ -352,6 +408,73 @@ def main():
         log("Done. Now run scripts/enable-compression.sql so new data is compressed on a schedule.")
         return 0
 
+    # The dump host rebuilds partitions while the import runs: files under new keys appear and the old ones are deleted. So the
+    # worker works through the pending files, then reads the manifest again and loads whatever is new, until a read finds
+    # nothing left. Files that failed in this run are not retried in it, so a bad file can't loop.
+    failures = 0
+    failed_keys = []
+    while True:
+        base_url, todo = pending_files(args, set(failed_keys))
+        if not todo:
+            break
+
+        loaded_any = False
+        for index, file in enumerate(todo, start=1):
+            key = file["key"]
+
+            # Any error in one file (download, extract, database) is logged and the worker moves on. The file stays
+            # unrecorded in ingest_file, so the next run tries it again. Only a run of failures in a row, which points at
+            # something systemic such as the database being down, stops the worker.
+            try:
+                min_start = load_file(args, base_url, work_root, index, len(todo), file)
+                failures = 0
+            except FileGone:
+                # Not a failure: the next manifest read lists the files that replaced it.
+                log(f"[{index}/{len(todo)}] {key} is no longer in the dump (its partition was rebuilt), skipping")
+                continue
+            except Exception:
+                failures += 1
+                failed_keys.append(key)
+                log(f"[{index}/{len(todo)}] {key} failed ({failures} in a row):\n{traceback.format_exc().rstrip()}")
+                if failures >= args.max_failures:
+                    log(f"{failures} files failed in a row. Stopping; run again to resume.")
+                    return 1
+                time.sleep(60)
+                continue
+
+            if min_start is _STOP:
+                print_stats(args.dsn)
+                return 2
+            if min_start is not None:
+                loaded_any = True
+
+            # Base files arrive in match id order, which is close to time order, so chunks well behind the file being
+            # loaded are finished. Residual and delta files hold rows from all periods and are not used to move the cutoff.
+            if args.compress_behind_days and file["kind"] == "base" and min_start is not None:
+                cutoff = min_start - timedelta(days=args.compress_behind_days)
+                compress_older_than(args.dsn, cutoff)
+
+        # --max-files is a trial run, and a pass that loaded nothing means the rest belongs to other workers.
+        if args.max_files or not loaded_any:
+            break
+
+    if failed_keys:
+        log(f"{len(failed_keys)} files failed and were not recorded; run again to retry them:")
+        for key in failed_keys:
+            log(f"  {key}")
+
+    # Compressing everything is left to --finalize. Another worker may still be loading, and compressing the chunks it is
+    # writing to would slow it down and fail.
+    log("Done. Once every worker has finished, run --finalize, then scripts/enable-compression.sql.")
+    return 1 if failed_keys else 0
+
+
+# Returned by load_file when the database has reached --stop-at-gb.
+_STOP = object()
+
+
+def pending_files(args, exclude):
+    """Reads the manifest and returns (base_url, files still to load), after --shard, --only, --skip and --max-files."""
     log("Reading manifest")
     with open_url(args.manifest_url) as response:
         manifest = json.load(response)
@@ -362,7 +485,7 @@ def main():
     files.sort(key=lambda f: (kinds.index(f["kind"]), f.get("partition", 0), f.get("built_at", "")))
 
     done = already_loaded(args.dsn)
-    todo = [f for f in files if f["key"] not in done]
+    todo = [f for f in files if f["key"] not in done and f["key"] not in exclude]
     log(f"{len(files)} match_player files in the manifest, {len(done)} already loaded, {len(todo)} to load")
 
     if args.shard:
@@ -379,56 +502,44 @@ def main():
     if args.max_files:
         todo = todo[: args.max_files]
 
-    for index, file in enumerate(todo, start=1):
-        key = file["key"]
+    return base_url, todo
 
-        if args.stop_at_gb:
-            size = database_size_gb(args.dsn)
-            if size >= args.stop_at_gb:
-                log(f"Database is {size:,.0f} GB, at or over --stop-at-gb {args.stop_at_gb:,.0f}. Stopping; run again to resume.")
-                print_stats(args.dsn)
-                return 2
 
-        claim = claim_file(args.dsn, key)
-        if claim is None:
-            log(f"[{index}/{len(todo)}] {key} is being loaded by another worker, skipping")
-            continue
+def load_file(args, base_url, work_root, index, total, file):
+    """Loads one manifest file unless another worker has it or has loaded it. Returns the file's earliest match start (None
+    when nothing was loaded), or _STOP once the database has reached --stop-at-gb."""
+    key = file["key"]
 
+    if args.stop_at_gb:
+        size = database_size_gb(args.dsn)
+        if size >= args.stop_at_gb:
+            log(f"Database is {size:,.0f} GB, at or over --stop-at-gb {args.stop_at_gb:,.0f}. Stopping; run again to resume.")
+            return _STOP
+
+    claim = claim_file(args.dsn, key)
+    if claim is None:
+        log(f"[{index}/{total}] {key} is being loaded by another worker, skipping")
+        return None
+
+    try:
+        if key in already_loaded(args.dsn):
+            log(f"[{index}/{total}] {key} was loaded by another worker, skipping")
+            return None
+
+        log(f"[{index}/{total}] {key} ({file['rows']:,} rows, {file['bytes'] / 1e6:,.0f} MB)")
+
+        out_dir = tempfile.mkdtemp(prefix="deadlock-ingest-", dir=work_root)
         try:
-            if key in already_loaded(args.dsn):
-                log(f"[{index}/{len(todo)}] {key} was loaded by another worker, skipping")
-                continue
-
-            log(f"[{index}/{len(todo)}] {key} ({file['rows']:,} rows, {file['bytes'] / 1e6:,.0f} MB)")
-
-            out_dir = tempfile.mkdtemp(prefix="deadlock-ingest-", dir=work_root)
-            try:
-                parquet_path = os.path.join(out_dir, "source.parquet")
-                download(f"{base_url}/{key}", parquet_path)
-                counts, min_start = extract(parquet_path, out_dir, args.threads, args.memory_limit)
-                os.remove(parquet_path)
-                load(args.dsn, key, out_dir, counts, args.slice_rows)
-            finally:
-                shutil.rmtree(out_dir, ignore_errors=True)
+            parquet_path = os.path.join(out_dir, "source.parquet")
+            download(f"{base_url}/{key}", parquet_path, file.get("bytes"))
+            counts, min_start = extract(parquet_path, out_dir, args.threads, args.memory_limit, args.since)
+            os.remove(parquet_path)
+            load(args.dsn, key, out_dir, counts, args.slice_rows)
+            return min_start
         finally:
-            claim.close()
-
-        # Base files arrive in match id order, which is close to time order, so chunks well behind the file being loaded
-        # are finished. Residual and delta files hold rows from all periods and are not used to move the cutoff.
-        if args.compress_behind_days and file["kind"] == "base" and min_start is not None:
-            cutoff = min_start - timedelta(days=args.compress_behind_days)
-            compress_older_than(args.dsn, cutoff)
-
-    if not args.max_files and not args.shard:
-        # The whole history has been loaded, so compress everything the scheduled policy would (older than 7 days).
-        log("Compressing remaining chunks older than 7 days")
-        compress_older_than(args.dsn, datetime.now(timezone.utc) - timedelta(days=7))
-        print_stats(args.dsn)
-        log("Done. Now run scripts/enable-compression.sql so new data is compressed on a schedule.")
-    else:
-        log("Done" + (" (run --finalize once every shard has finished)" if args.shard else ""))
-
-    return 0
+            shutil.rmtree(out_dir, ignore_errors=True)
+    finally:
+        claim.close()
 
 
 if __name__ == "__main__":
