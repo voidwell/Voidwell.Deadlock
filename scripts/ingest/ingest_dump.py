@@ -8,6 +8,11 @@ For each file in the dump manifest that has not been loaded yet, the script
   3. copies them into Postgres in committed slices, skipping matches that are already loaded, and records the file in
      ingest_file so a re-run skips it.
 
+The dump host rebuilds partitions under new file names, so a name alone doesn't tell whether a file's rows are loaded. A
+partition's base file holds the rows ingested up to the time in its name, and residual and delta files hold the rows ingested
+in a time window across all partitions. Once a partition's base file is loaded, its rebuilds are skipped for as long as the
+residual and delta files loaded since cover the time up to the rebuild.
+
 Run it after the EF migrations have created the tables. The app keeps the data current afterwards; re-running the script
 is safe and fills any matches the app missed.
 
@@ -16,6 +21,7 @@ Usage:
   python ingest_dump.py --extract-only path/to/file.parquet     # no database needed; prints row counts
 """
 import argparse
+import re
 import json
 import os
 import shutil
@@ -211,14 +217,14 @@ def extract(parquet_path, out_dir, threads, memory_limit, since=None):
     return counts, min_start
 
 
-def load(dsn, key, out_dir, counts, slice_rows):
+def load(dsn, key, out_dir, counts, slice_rows, decompress_min_rows):
     """Loads a file's CSVs into the tables in small committed slices, skipping matches that are already loaded.
 
-    The dump host rebuilds partitions under new keys, so a file can repeat matches loaded from an earlier build. Inserting
-    those rows again with ON CONFLICT DO NOTHING is very slow once their chunks are compressed (about 1k rows/s against
-    24k), so the file's matches are first checked against the match table, limited to the file's time range so only a
-    chunk or two is read. Players, items and stats are then loaded only for the new matches, and the match rows go in
-    last. A match row therefore means its other rows are complete: after a crash the file is read again, its matches still
+    The dump host rebuilds partitions under new keys, and residual and delta files repeat matches that are already loaded.
+    Inserting those rows again with ON CONFLICT DO NOTHING is very slow once their chunks are compressed (about 1k rows/s
+    against 24k), so the file's matches are first checked against the match table one day at a time, so each lookup only
+    reads that day's part of a chunk. Players, items and stats are then loaded only for the new matches, and the match rows
+    go in last. A match row therefore means its other rows are complete: after a crash the file is read again, its matches still
     count as new, and the rows that did get in are skipped by ON CONFLICT.
 
     Each CSV is sorted by match id. It is read in slices of slice_rows lines; every slice is copied into a small temp table
@@ -250,17 +256,23 @@ def load(dsn, key, out_dir, counts, slice_rows):
             with conn.cursor() as cur, open(os.path.join(out_dir, "match.csv"), "rb") as csv_file:
                 with cur.copy(f"COPY stg_match_all ({match_columns}) FROM STDIN WITH (FORMAT csv)") as copy:
                     copy.write(csv_file.read())
-            low, high = conn.execute("SELECT min(start_time), max(start_time) FROM stg_match_all").fetchone()
 
-            # The bounds are literals so the planner can exclude chunks outside the file's time range. Without them the
-            # lookup reads every chunk of the compressed match table (a lookup like that once exhausted the server's
-            # memory).
-            conn.execute(
-                sql.SQL(
-                    "CREATE TEMP TABLE new_match AS SELECT s.match_id FROM stg_match_all s WHERE NOT EXISTS ("
-                    "SELECT 1 FROM match m WHERE m.start_time >= {low} AND m.start_time <= {high} AND m.match_id = s.match_id)"
-                ).format(low=sql.Literal(low), high=sql.Literal(high))
-            )
+            # A base file covers a day or two, but residual and delta files hold late matches from the whole year. The lookup
+            # runs one day at a time with the bounds as literals, so the planner excludes every chunk outside that day and
+            # skips the compressed batches outside it. A single lookup over the whole range reads every chunk of the
+            # compressed match table (a lookup like that once exhausted the server's memory).
+            conn.execute("CREATE TEMP TABLE new_match AS SELECT match_id, start_time FROM stg_match_all WITH NO DATA")
+            days = conn.execute(
+                "SELECT min(start_time), max(start_time) FROM stg_match_all GROUP BY date_trunc('day', start_time, 'UTC') ORDER BY 1"
+            ).fetchall()
+            for low, high in days:
+                conn.execute(
+                    sql.SQL(
+                        "INSERT INTO new_match SELECT s.match_id, s.start_time FROM stg_match_all s "
+                        "WHERE s.start_time >= {low} AND s.start_time <= {high} AND NOT EXISTS ("
+                        "SELECT 1 FROM match m WHERE m.start_time >= {low} AND m.start_time <= {high} AND m.match_id = s.match_id)"
+                    ).format(low=sql.Literal(low), high=sql.Literal(high))
+                )
             conn.execute("CREATE UNIQUE INDEX ON new_match (match_id)")
             conn.execute("ANALYZE new_match")
             new_matches = conn.execute("SELECT count(*) FROM new_match").fetchone()[0]
@@ -269,7 +281,7 @@ def load(dsn, key, out_dir, counts, slice_rows):
             log(f"  {counts['match'] - new_matches:,} of {counts['match']:,} matches are already loaded, skipping their rows")
 
         if new_matches:
-            decompress_overlapping(conn, low, high)
+            decompress_busy_chunks(conn, counts, decompress_min_rows)
 
             for table, (columns, _) in TABLES.items():
                 if table == "match" or counts[table] == 0:
@@ -317,30 +329,45 @@ def load(dsn, key, out_dir, counts, slice_rows):
         )
 
 
-def decompress_overlapping(conn, low, high):
-    """Decompresses the compressed chunks a file's matches fall in, before its rows are inserted.
+def decompress_busy_chunks(conn, counts, min_rows):
+    """Decompresses the compressed chunks that are about to receive many new rows, before they are inserted.
 
     Inserting into a compressed chunk is very slow even for new rows: Timescale decompresses the batches each row could
-    conflict with, one insert at a time. Decompressing the chunk once up front lets the inserts run at full speed. The
-    compress-behind pass compresses the chunk again once loading has moved three days past it, and --finalize does the
-    rest. A chunk that can't be decompressed (another worker holds it) is loaded into as it is, just more slowly.
+    conflict with, one insert at a time. For a chunk getting many rows, decompressing it once up front lets the inserts run
+    at full speed. But decompressing a chunk rewrites all of it, and it has to be compressed again later, so a chunk that
+    only gets a few late matches (typical of residual and delta files) is inserted into as it is. The number of rows a
+    chunk gets is estimated from its new matches and the file's rows per match.
+
+    The compress-behind pass compresses a decompressed chunk again once loading has moved three days past it, and
+    --finalize does the rest. A chunk that can't be decompressed (another worker holds it) is loaded into as it is.
     """
     import psycopg
 
     for table in TABLES:
-        chunks = [r[0] for r in conn.execute(
-            "SELECT format('%%I.%%I', chunk_schema, chunk_name) FROM timescaledb_information.chunks "
-            "WHERE format('%%I.%%I', hypertable_schema, hypertable_name)::regclass = %s::regclass "
-            "AND is_compressed AND range_start <= %s AND range_end > %s",
-            (table, high, low),
-        ).fetchall()]
-        for chunk in chunks:
+        if not counts[table]:
+            continue
+        rows_per_match = counts[table] / counts["match"]
+        chunks = conn.execute(
+            "SELECT format('%%I.%%I', c.chunk_schema, c.chunk_name), count(*) FROM timescaledb_information.chunks c "
+            "JOIN new_match n ON n.start_time >= c.range_start AND n.start_time < c.range_end "
+            "WHERE format('%%I.%%I', c.hypertable_schema, c.hypertable_name)::regclass = %s::regclass AND c.is_compressed "
+            "GROUP BY 1 ORDER BY 1",
+            (table,),
+        ).fetchall()
+        left = 0
+        for chunk, matches in chunks:
+            estimate = matches * rows_per_match
+            if estimate < min_rows:
+                left += 1
+                continue
             started = time.time()
             try:
                 conn.execute("SELECT decompress_chunk(%s::regclass, if_compressed => true)", (chunk,))
-                log(f"  Decompressed {chunk} ({table}) in {time.time() - started:,.0f} s so new rows load at full speed")
+                log(f"  Decompressed {chunk} ({table}, ~{estimate:,.0f} new rows) in {time.time() - started:,.0f} s")
             except psycopg.Error as error:
                 log(f"  Couldn't decompress {chunk}, loading into it compressed: {str(error).splitlines()[0]}")
+        if left:
+            log(f"  {left} compressed {table} chunks get fewer than {min_rows:,} new rows each, inserting into them compressed")
 
 
 def claim_file(dsn, key):
@@ -419,7 +446,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dsn", default=os.environ.get("DEADLOCK_PG_DSN"), help="Postgres connection string (or set DEADLOCK_PG_DSN)")
     parser.add_argument("--manifest-url", default=MANIFEST_URL)
-    parser.add_argument("--kinds", default="base,residual,delta", help="Manifest file kinds to load, in this order")
+    parser.add_argument("--kinds", default="base,residual,delta",
+                        help="Manifest file kinds to load. Residual and delta files are always loaded before base files")
     parser.add_argument("--max-files", type=int, help="Stop after this many files (useful for a trial run)")
     parser.add_argument("--work-dir", help="Scratch directory for downloads and CSVs (needs room for the largest file)")
     parser.add_argument("--threads", type=int, default=4)
@@ -444,6 +472,8 @@ def main():
     parser.add_argument("--max-failures", type=int, default=5,
                         help="Stop after this many files in a row fail (a failed file is logged, left unrecorded and retried "
                              "on the next run)")
+    parser.add_argument("--decompress-min-rows", type=int, default=50_000,
+                        help="Decompress a compressed chunk before loading into it only if it gets about this many new rows")
     parser.add_argument("--slice-rows", type=int, default=400_000,
                         help="Rows inserted per committed slice. Smaller slices hold the chunk-creation lock for less time")
     parser.add_argument("--stats", action="store_true", help="Print compression statistics and exit")
@@ -546,6 +576,79 @@ def main():
 _STOP = object()
 
 
+def file_window(key):
+    """Returns (generation, partition, lo, hi) for a dump file name, with lo and hi in unix seconds.
+
+    Base files are named part-<partition>/<hi>-<hash>-<n> and hold the partition's rows ingested up to hi. Residual and
+    delta files are named <lo>-<hi>-<hash> and hold the rows ingested between lo and hi, across all partitions (partition and
+    lo are None where they don't apply). Returns None for a name in neither form.
+    """
+    def seconds(text):
+        return datetime.strptime(text, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).timestamp()
+
+    match = re.search(r"/(g\d+)/base/part-(\d+)/(\d{8}T\d{6}Z)-", key)
+    if match:
+        return match[1], int(match[2]), None, seconds(match[3])
+    match = re.search(r"/(g\d+)/(?:residual|delta)/(\d{8}T\d{6}Z)-(\d{8}T\d{6}Z)-", key)
+    if match:
+        return match[1], None, seconds(match[2]), seconds(match[3])
+    return None
+
+
+def covered_until(start, windows):
+    """How far from start the (lo, hi) windows, sorted by lo, cover without a gap."""
+    end = start
+    for lo, hi in windows:
+        if lo > end:
+            break
+        end = max(end, hi)
+    return end
+
+
+def drop_covered(files, done, exclude):
+    """Leaves out the files whose rows are already loaded, or will be once the pending residual and delta files are.
+
+    A residual or delta file is covered when the ones loaded before span its whole window (the host merges hourly deltas
+    into residuals under new names). A base file is covered when an earlier build of its partition is loaded and the
+    residual and delta windows reach from that build up to this one. Coverage counts the pending residual and delta files
+    too, since they are loaded first. If one of them fails or disappears, the next manifest read no longer counts it and
+    the base files it would have covered are loaded instead.
+    """
+    windows = {}  # generation -> [(lo, hi)] of residual and delta files, loaded or about to be
+    base_hi = {}  # (generation, partition) -> newest loaded build
+    for key in done:
+        window = file_window(key)
+        if not window:
+            continue
+        generation, partition, lo, hi = window
+        if partition is None:
+            windows.setdefault(generation, []).append((lo, hi))
+        else:
+            base_hi[(generation, partition)] = max(base_hi.get((generation, partition), 0), hi)
+
+    loaded_windows = {generation: sorted(w) for generation, w in windows.items()}
+    kept = []
+    for f in files:
+        window = file_window(f["key"])
+        if window and window[1] is None and covered_until(window[2], loaded_windows.get(window[0], [])) >= window[3]:
+            continue
+        kept.append(f)
+        if window and window[1] is None and f["key"] not in done and f["key"] not in exclude:
+            windows.setdefault(window[0], []).append((window[2], window[3]))
+
+    windows = {generation: sorted(w) for generation, w in windows.items()}
+    result = []
+    for f in kept:
+        window = file_window(f["key"])
+        if window and window[1] is not None:
+            generation, partition, _, hi = window
+            loaded = base_hi.get((generation, partition))
+            if loaded is not None and covered_until(loaded, windows.get(generation, [])) >= hi:
+                continue
+        result.append(f)
+    return result
+
+
 def pending_files(args, exclude):
     """Reads the manifest and returns (base_url, files still to load), after --shard, --only, --skip and --max-files."""
     log("Reading manifest")
@@ -555,11 +658,26 @@ def pending_files(args, exclude):
     base_url = manifest["public_url"].rstrip("/")
     kinds = args.kinds.split(",")
     files = [f for f in manifest["tables"]["match_player"]["files"] if f["kind"] in kinds]
-    files.sort(key=lambda f: (kinds.index(f["kind"]), f.get("partition", 0), f.get("built_at", "")))
+    # Residual and delta files go first: they bring loaded partitions up to date, which is what lets rebuilds of those
+    # partitions be skipped.
+    files.sort(key=lambda f: (f["kind"] == "base", f.get("lo", 0), f.get("partition", 0), f.get("built_at", "")))
+
+    # Files whose newest match is older than --max-age-days would load nothing, so leave them out before downloading. The
+    # manifest gives each base file's time range; residual and delta files have none and are always kept.
+    if args.since:
+        since = args.since.timestamp()
+        old = [f for f in files if f.get("max_start_time") is not None and f["max_start_time"] < since]
+        if old:
+            log(f"{len(old)} files ({sum(f['bytes'] for f in old) / 1e9:,.0f} GB) hold only matches older than --max-age-days, skipping them")
+            old_keys = {f["key"] for f in old}
+            files = [f for f in files if f["key"] not in old_keys]
 
     done = already_loaded(args.dsn)
     todo = [f for f in files if f["key"] not in done and f["key"] not in exclude]
-    log(f"{len(files)} match_player files in the manifest, {len(done)} already loaded, {len(todo)} to load")
+    pending = len(todo)
+    todo = drop_covered(todo, done, exclude)
+    log(f"{len(files)} match_player files in the manifest, {len(done)} loaded before, {pending - len(todo)} covered by "
+        f"loaded files, {len(todo)} to load")
 
     if args.shard:
         shard_index, shard_count = (int(x) for x in args.shard.split("/"))
@@ -607,7 +725,7 @@ def load_file(args, base_url, work_root, index, total, file):
             download(f"{base_url}/{key}", parquet_path, file.get("bytes"))
             counts, min_start = extract(parquet_path, out_dir, args.threads, args.memory_limit, args.since)
             os.remove(parquet_path)
-            load(args.dsn, key, out_dir, counts, args.slice_rows)
+            load(args.dsn, key, out_dir, counts, args.slice_rows, args.decompress_min_rows)
             return min_start
         finally:
             shutil.rmtree(out_dir, ignore_errors=True)
