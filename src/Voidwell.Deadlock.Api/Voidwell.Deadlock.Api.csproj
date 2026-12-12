@@ -20,6 +20,8 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Only here to lift a vulnerable transitive version; see Directory.Packages.props. -->
+    <PackageReference Include="Microsoft.Bcl.Cryptography" />
     <PackageReference Include="Voidwell.Common.Authentication" />
     <PackageReference Include="Voidwell.Common.Cache" />
     <PackageReference Include="Voidwell.Common.Logging" />
