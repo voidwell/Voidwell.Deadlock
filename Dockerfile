@@ -16,6 +16,7 @@ RUN --mount=type=cache,target=/root/.nuget/packages \
     dotnet publish -c Release -o /app/publish ./src/Voidwell.Deadlock.Api/Voidwell.Deadlock.Api.csproj
 
 # --- Runtime ---
+# Must match the TargetFramework in Directory.Build.props: an app doesn't start on a runtime image of a different major version.
 FROM mcr.microsoft.com/dotnet/aspnet:11.0
 WORKDIR /app
 
