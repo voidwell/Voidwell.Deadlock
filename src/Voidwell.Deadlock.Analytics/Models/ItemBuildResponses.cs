@@ -56,7 +56,10 @@ public record ItemBuildStep(
 
 /// <param name="Query">The period, mode and ranks covered.</param>
 /// <param name="Hero">The hero and its overall result.</param>
-/// <param name="Games">The hero's games with item data in the query. Players who left the match are not counted.</param>
+/// <param name="Games">
+/// The hero's games the build was worked out from. Players who left the match are not counted. For a popular hero over
+/// a long period this is an even sample of the games in the query, of about 250,000.
+/// </param>
 /// <param name="WinRate">Win rate of <paramref name="Games"/>.</param>
 /// <param name="Items">The build, in buying order.</param>
 /// <param name="FullBuildGames">Games where every non-core item of the build was bought.</param>

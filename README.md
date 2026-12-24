@@ -56,11 +56,11 @@ Also keep the write-ahead log from filling the disk during the load: do not arch
 
 ### Keeping it current
 
-The `MatchUpdater` hosted service runs every few minutes. It lists the matches that started in a trailing window (a match only appears once it has ended, so the window looks back past the last run), skips those already stored, and fetches and writes the rest. A run that fails is retried over the same window. It is off until enabled; see [Background services](#background-services).
+The `MatchUpdater` hosted service runs every 5 minutes. Matches reach the API long after they are played (a median of about six hours, a third more than a day, almost all within 9 days), so it can't look for them by start time. Each run reads `/v1/matches/recently-fetched`, the matches the API fetched in the last 10 minutes whenever they were played, and fetches and writes the ones not stored yet. Once a day, and whenever more than 10 minutes passed since the last successful run (for example after a restart), it also sweeps every match that started in the last 10 days and stores the missing ones. It is off until enabled; see [Background services](#background-services).
 
 ## Analytics
 
-The raw match tables are far too large to query directly, so the analytics endpoints read **daily rollup tables**: `match_day`, `hero_day` and `hero_ban_day` for heroes, and `hero_item_day`, `item_day`, `hero_build_shape_day`, `hero_build_day`, `hero_ability_day` and `hero_ability_pick_day` for items, builds and abilities, `hero_matchup_day`, `hero_synergy_day`, `hero_lane_day` and `team_composition_day` for matchups and compositions, and `hero_curve_day` and `team_lead_day` for how matches develop, and `match_hour_day`, `match_duration_day`, `match_objective_day` and `match_leaver_day` for matches as a whole. Each row is one UTC day, match mode and rank tier, so any date range, patch or rank bracket is built by summing rows. The exception is `hero_item_build`, which keeps one row per player with the shop items they bought, because item combinations are far too many to count in advance; it is a hypertable compressed by hero. `RollupUpdater` recomputes the newest days every hour. Older history is built on request, once the import has finished:
+The raw match tables are far too large to query directly, so the analytics endpoints read **daily rollup tables**: `match_day`, `hero_day` and `hero_ban_day` for heroes, and `hero_item_day`, `item_day`, `hero_build_shape_day`, `hero_build_day`, `hero_ability_day` and `hero_ability_pick_day` for items, builds and abilities, `hero_matchup_day`, `hero_synergy_day`, `hero_lane_day` and `team_composition_day` for matchups and compositions, and `hero_curve_day` and `team_lead_day` for how matches develop, and `match_hour_day`, `match_duration_day`, `match_objective_day` and `match_leaver_day` for matches as a whole. Each row is one UTC day, match mode and rank tier, so any date range, patch or rank bracket is built by summing rows. The exception is `hero_item_build`, which keeps one row per player with the shop items they bought, because item combinations are far too many to count in advance; it is a hypertable compressed by hero. Every hour, `RollupUpdater` compares each of the last 10 days' match count with the count its rollups were built from, and rebuilds the days that are new or changed by more than 1%. A full day takes about 10 minutes to rebuild. Older history is built on request, once the import has finished:
 
 ```
 POST /deadlock/rollups/rebuild            (administrators; defaults to every day with matches; runs in the background)
@@ -144,12 +144,13 @@ Read from `appsettings.json`, `appsettings.{Environment}.json`, then environment
 | `AssetsBaseUrl` | No | Defaults to `https://api.deadlock-api.com` |
 | `RedisConfiguration` | No | Empty keeps the cache in memory |
 | `HostedServices:{Name}:Enabled` | No | Turns a background service on or off and locks it; see [Background services](#background-services) |
-| `MatchUpdateIntervalMinutes` | No | Minutes between match update runs (default 5) |
-| `MatchUpdateOverlapMinutes` | No | How far before the last run each run looks (default 120) |
-| `MatchUpdateInitialLookbackHours` | No | First run on an empty database looks this far back (default 24) |
+| `MatchUpdateIntervalMinutes` | No | Minutes between match update runs; keep it under 10 (default 5) |
+| `MatchUpdateSweepIntervalHours` | No | Hours between sweeps of recent matches (default 24) |
+| `MatchUpdateSweepDays` | No | How many days back a sweep looks (default 10) |
 | `MatchUpdateBatchSize` | No | Matches per API request (default 100) |
 | `RollupIntervalMinutes` | No | Minutes between rollup runs (default 60) |
-| `RollupRecomputeDays` | No | Newest days recomputed on each run (default 3) |
+| `RollupLookbackDays` | No | Newest days checked for changes on each run (default 10) |
+| `RollupMinChangePercent` | No | Change in a day's match count that triggers a rebuild (default 1) |
 
 ## Background services
 

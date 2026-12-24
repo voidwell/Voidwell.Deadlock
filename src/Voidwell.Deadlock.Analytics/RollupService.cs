@@ -7,7 +7,7 @@ namespace Voidwell.Deadlock.Analytics;
 public interface IRollupService
 {
     /// <summary>
-    /// Recomputes the newest days with matches, and any days since the last rollup. Returns how many days were rebuilt.
+    /// Recomputes the newest days whose matches changed since they were rolled up. Returns how many days were rebuilt.
     /// </summary>
     Task<int> UpdateRecentAsync(CancellationToken cancellationToken);
 
@@ -38,22 +38,48 @@ public class RollupService : IRollupService
             return 0;
         }
 
-        var recompute = Math.Max(1, _options.RollupRecomputeDays);
-        var latestRollup = await _rollupRepository.GetLatestRollupDayAsync(cancellationToken);
-
-        // Without any rollups only the newest days are built here. Building history is a deliberate step (a rebuild),
-        // because it should wait until the history has finished loading.
-        var from = (latestRollup ?? matchDays.Value.Last).AddDays(-(recompute - 1));
+        // Only the newest days are checked. Building older history is a deliberate step (a rebuild), because it should
+        // wait until the history has finished loading.
         var to = matchDays.Value.Last;
+        var from = to.AddDays(-(Math.Max(1, _options.RollupLookbackDays) - 1));
 
-        if (from > to)
+        var matchCounts = await _rollupRepository.GetMatchCountsByDayAsync(from, cancellationToken);
+        var rolledUpCounts = await _rollupRepository.GetRolledUpMatchCountsByDayAsync(from, cancellationToken);
+        var days = SelectDaysToRebuild(matchCounts, rolledUpCounts, from, to, _options.RollupMinChangePercent);
+
+        foreach (var day in days)
         {
-            return 0;
+            await RebuildAsync(day, day, null, cancellationToken);
         }
 
-        await RebuildAsync(from, to, null, cancellationToken);
+        return days.Count;
+    }
 
-        return to.DayNumber - from.DayNumber + 1;
+    /// <summary>
+    /// The days from <paramref name="from"/> to <paramref name="to"/> whose rollups are missing or out of date: days with
+    /// matches but no rollups, and days whose match count differs from their rollups' by more than
+    /// <paramref name="minChangePercent"/>.
+    /// </summary>
+    public static IReadOnlyList<DateOnly> SelectDaysToRebuild(IReadOnlyDictionary<DateOnly, long> matchCounts,
+        IReadOnlyDictionary<DateOnly, long> rolledUpCounts, DateOnly from, DateOnly to, double minChangePercent)
+    {
+        var days = new List<DateOnly>();
+
+        for (var day = from; day <= to; day = day.AddDays(1))
+        {
+            var matches = matchCounts.GetValueOrDefault(day);
+            if (matches == 0)
+            {
+                continue;
+            }
+
+            if (!rolledUpCounts.TryGetValue(day, out var rolledUp) || Math.Abs(matches - rolledUp) > rolledUp * minChangePercent / 100)
+            {
+                days.Add(day);
+            }
+        }
+
+        return days;
     }
 
     public async Task RebuildAsync(DateOnly from, DateOnly to, Action<DateOnly>? onDayCompleted, CancellationToken cancellationToken)

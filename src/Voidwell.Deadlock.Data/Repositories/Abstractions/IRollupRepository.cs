@@ -13,6 +13,17 @@ public interface IRollupRepository
     Task<(DateOnly First, DateOnly Last)?> GetMatchDayRangeAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// The number of stored matches on each UTC day from <paramref name="from"/> on. Days without matches are left out.
+    /// </summary>
+    Task<IReadOnlyDictionary<DateOnly, long>> GetMatchCountsByDayAsync(DateOnly from, CancellationToken cancellationToken = default);
+
+    /// <summary>
+    /// The number of matches each rolled-up UTC day from <paramref name="from"/> on was built from. Days without rollups are
+    /// left out.
+    /// </summary>
+    Task<IReadOnlyDictionary<DateOnly, long>> GetRolledUpMatchCountsByDayAsync(DateOnly from, CancellationToken cancellationToken = default);
+
+    /// <summary>
     /// Recomputes every rollup for one UTC day from the match tables, replacing what was stored for that day.
     /// </summary>
     Task RebuildDayAsync(DateOnly day, CancellationToken cancellationToken = default);

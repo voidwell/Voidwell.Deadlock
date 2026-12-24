@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using Voidwell.Deadlock.Collections.Models;
 
 namespace Voidwell.Deadlock.Collections.Collection;
@@ -20,10 +21,16 @@ public class MatchCollection : IMatchCollection
         _client = client;
     }
 
-    public async Task<IReadOnlyList<MatchMetadataModel>> ListMatchesAsync(DateTime since, CancellationToken cancellationToken = default)
+    public async Task<IReadOnlyList<RecentlyFetchedMatchModel>> ListRecentlyFetchedAsync(CancellationToken cancellationToken = default)
+    {
+        var matches = await _client.GetListAsync<RecentlyFetchedMatchModel>("v1/matches/recently-fetched", cancellationToken);
+        return matches.ToList();
+    }
+
+    public async IAsyncEnumerable<IReadOnlyList<MatchMetadataModel>> ListMatchPagesAsync(DateTime since,
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         var sinceUnix = new DateTimeOffset(DateTime.SpecifyKind(since, DateTimeKind.Utc)).ToUnixTimeSeconds();
-        var matches = new List<MatchMetadataModel>();
         long minMatchId = 0;
 
         // The endpoint has no cursor, so pages are walked in match id order using min_match_id.
@@ -33,17 +40,21 @@ public class MatchCollection : IMatchCollection
                 $"&min_unix_timestamp={sinceUnix}&min_match_id={minMatchId}" +
                 $"&order_by=match_id&order_direction=asc&limit={_listPageSize}";
 
-            var pageCount = 0;
+            var page = new List<MatchMetadataModel>();
             await foreach (var match in _client.StreamLinesAsync<MatchMetadataModel>(path, cancellationToken))
             {
-                matches.Add(match);
+                page.Add(match);
                 minMatchId = match.MatchId + 1;
-                pageCount++;
             }
 
-            if (pageCount < _listPageSize)
+            if (page.Count > 0)
             {
-                return matches;
+                yield return page;
+            }
+
+            if (page.Count < _listPageSize)
+            {
+                yield break;
             }
         }
     }

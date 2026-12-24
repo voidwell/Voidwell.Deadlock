@@ -21,10 +21,16 @@ public interface IItemBuildService
 public class ItemBuildService : IItemBuildService
 {
     /// <summary>
-    /// The longest period a build can be worked out from. Every game in it is loaded, about 6,000 a day for a popular hero,
-    /// which for 60 days is around 100 MB while the request runs.
+    /// The longest period a build can be worked out from.
     /// </summary>
     public const int MaxDays = 60;
+
+    /// <summary>
+    /// The most games a build is worked out from. A popular hero has over 100,000 games a day, far more than are needed and
+    /// too many to hold in memory for a request (each game takes about 200 bytes), so busier periods are sampled evenly down
+    /// to about this many.
+    /// </summary>
+    public const int MaxSampleGames = 250_000;
 
     /// <summary>
     /// Twelve item slots and four flex slots.
@@ -76,7 +82,9 @@ public class ItemBuildService : IItemBuildService
         var itemIndexes = new Dictionary<long, int>();
         var games = new List<ItemBuildGame>();
 
-        await foreach (var record in _itemRepository.GetHeroItemBuildsAsync(heroId, filter, cancellationToken))
+        var sampleEvery = (int)Math.Ceiling(hero.Games / (double)MaxSampleGames);
+
+        await foreach (var record in _itemRepository.GetHeroItemBuildsAsync(heroId, filter, Math.Max(1, sampleEvery), cancellationToken))
         {
             var items = new int[record.ItemIds.Length];
 
