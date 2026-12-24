@@ -4,25 +4,24 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageVersion Include="AsyncKeyedLock" Version="8.1.2" />
-    <PackageVersion Include="EFCore.NamingConventions" Version="10.0.1" />
-    <PackageVersion Include="FlexLabs.EntityFrameworkCore.Upsert" Version="10.1.0" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore" Version="10.0.16" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.16" />
-    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="10.0.16" />
+    <PackageVersion Include="EFCore.NamingConventions" Version="11.0.0" />
+    <PackageVersion Include="FlexLabs.EntityFrameworkCore.Upsert" Version="11.0.0" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Design" Version="11.0.1" />
+    <PackageVersion Include="Microsoft.EntityFrameworkCore.Relational" Version="11.0.1" />
     <PackageVersion Include="Microsoft.EntityFrameworkCore.Tools" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.DependencyInjection" Version="11.0.1" />
-    <PackageVersion Include="Microsoft.Extensions.Hosting.Abstractions" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.Http" Version="11.0.1" />
     <PackageVersion Include="Microsoft.Extensions.Options.ConfigurationExtensions" Version="11.0.1" />
     <PackageVersion Include="Moq" Version="4.21.0" />
-    <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="10.0.3" />
+    <PackageVersion Include="Npgsql.EntityFrameworkCore.PostgreSQL" Version="11.0.0" />
     <PackageVersion Include="Riok.Mapperly" Version="4.3.1" />
-    <PackageVersion Include="Voidwell.Common.Authentication" Version="1.1.0" />
-    <PackageVersion Include="Voidwell.Common.Cache" Version="1.1.0" />
-    <PackageVersion Include="Voidwell.Common.Configuration.EntityFramework" Version="1.1.0" />
-    <PackageVersion Include="Voidwell.Common.Logging" Version="1.1.0" />
-    <PackageVersion Include="Voidwell.Common.State" Version="1.1.0" />
-    <PackageVersion Include="Voidwell.Common.Swagger" Version="1.1.0" />
+    <PackageVersion Include="Voidwell.Common.Authentication" Version="11.0.0" />
+    <PackageVersion Include="Voidwell.Common.Cache" Version="11.0.0" />
+    <PackageVersion Include="Voidwell.Common.Configuration.EntityFramework" Version="11.0.0" />
+    <PackageVersion Include="Voidwell.Common.Logging" Version="11.0.0" />
+    <PackageVersion Include="Voidwell.Common.State" Version="11.0.0" />
+    <PackageVersion Include="Voidwell.Common.Swagger" Version="11.0.0" />
     <PackageVersion Include="xunit.v3" Version="4.0.4" />
   </ItemGroup>
 </Project>
