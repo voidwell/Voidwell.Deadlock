@@ -36,6 +36,11 @@ updates:
 
   - package-ecosystem: docker
     directory: "/"
+    # The .NET images move to a new major together with the TargetFramework, as a deliberate change. A major bump on its
+    # own passes CI (the image builds) but the app then fails to start, because the runtime image lacks its framework.
+    ignore:
+      - dependency-name: "dotnet/*"
+        update-types: ["version-update:semver-major"]
     schedule:
       interval: weekly
       day: monday
