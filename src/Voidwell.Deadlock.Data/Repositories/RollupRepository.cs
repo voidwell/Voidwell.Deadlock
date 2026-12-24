@@ -438,6 +438,35 @@ public class RollupRepository : IRollupRepository
         return (DateOnly.FromDateTime(first.Value.ToUniversalTime()), DateOnly.FromDateTime(last.Value.ToUniversalTime()));
     }
 
+    public async Task<IReadOnlyDictionary<DateOnly, long>> GetMatchCountsByDayAsync(DateOnly from, CancellationToken cancellationToken = default)
+    {
+        using var dbContext = _dbContextFactory.CreateDbContext();
+
+        // Bounded by start time so only the chunks holding these days are read. The day is taken in UTC.
+        var since = from.ToDateTime(TimeOnly.MinValue, DateTimeKind.Utc);
+        var counts = await dbContext.Matches
+            .Where(a => a.StartTime >= since)
+            .GroupBy(a => DateOnly.FromDateTime(a.StartTime))
+            .Select(a => new { Day = a.Key, Matches = a.LongCount() })
+            .ToListAsync(cancellationToken);
+
+        return counts.ToDictionary(a => a.Day, a => a.Matches);
+    }
+
+    public async Task<IReadOnlyDictionary<DateOnly, long>> GetRolledUpMatchCountsByDayAsync(DateOnly from, CancellationToken cancellationToken = default)
+    {
+        using var dbContext = _dbContextFactory.CreateDbContext();
+
+        // match_day counts every match of the day once, across its mode and tier rows.
+        var counts = await dbContext.MatchDays
+            .Where(a => a.Day >= from)
+            .GroupBy(a => a.Day)
+            .Select(a => new { Day = a.Key, Matches = a.Sum(b => (long)b.Matches) })
+            .ToListAsync(cancellationToken);
+
+        return counts.ToDictionary(a => a.Day, a => a.Matches);
+    }
+
     public async Task RebuildDayAsync(DateOnly day, CancellationToken cancellationToken = default)
     {
         using var dbContext = _dbContextFactory.CreateDbContext();

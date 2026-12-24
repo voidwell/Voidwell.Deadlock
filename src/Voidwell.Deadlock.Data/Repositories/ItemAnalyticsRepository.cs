@@ -45,12 +45,18 @@ public class ItemAnalyticsRepository : IItemAnalyticsRepository
             .ToListAsync();
     }
 
-    public async IAsyncEnumerable<HeroItemBuildRecord> GetHeroItemBuildsAsync(int heroId, AnalyticsFilter filter,
+    public async IAsyncEnumerable<HeroItemBuildRecord> GetHeroItemBuildsAsync(int heroId, AnalyticsFilter filter, int sampleEvery = 1,
         [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
         using var dbContext = _dbContextFactory.CreateDbContext();
 
-        var records = dbContext.HeroItemBuilds.Where(a => a.HeroId == heroId).InFilter(filter)
+        var builds = dbContext.HeroItemBuilds.Where(a => a.HeroId == heroId).InFilter(filter);
+        if (sampleEvery > 1)
+        {
+            builds = builds.Where(a => a.MatchId % sampleEvery == 0);
+        }
+
+        var records = builds
             .Select(a => new HeroItemBuildRecord
             {
                 Won = a.Won,

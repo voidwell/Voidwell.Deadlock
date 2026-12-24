@@ -21,9 +21,11 @@ public interface IItemAnalyticsRepository
 
     /// <summary>
     /// The shop items each of one hero's players bought, one record per player per match. Streamed, because a month of
-    /// a popular hero is around 200,000 records.
+    /// a popular hero is millions of records. With <paramref name="sampleEvery"/> above 1, only the matches whose id is a
+    /// multiple of it are read: an even sample of about one in that many games across the period.
     /// </summary>
-    IAsyncEnumerable<HeroItemBuildRecord> GetHeroItemBuildsAsync(int heroId, AnalyticsFilter filter, CancellationToken cancellationToken = default);
+    IAsyncEnumerable<HeroItemBuildRecord> GetHeroItemBuildsAsync(int heroId, AnalyticsFilter filter, int sampleEvery = 1,
+        CancellationToken cancellationToken = default);
 
     /// <summary>
     /// The hero's most played community builds with at least <paramref name="minGames"/> games, most played first.
